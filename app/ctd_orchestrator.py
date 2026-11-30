@@ -1,198 +1,11 @@
-"""CTD multi-station mission preview: pure logic, no hardware or MAVLink I/O.
-
-This is NOT a vehicle controller. It consumes synthetic or prevalidated observations,
-returns proposals, and cannot send commands. Explicitly reset after any fault.
-"""
-from dataclasses import dataclass
-from threading import RLock
-import math
-from ctd_lifecycle import CTDLifecycle, Observation, Phase
-
-
-@dataclass(frozen=True)
-class PreviewInput:
-    now: float
-    sequence: int | None
-    mission_validated: bool
-    mission_telemetry_fresh: bool
-    position_fresh: bool
-    position_error_m: float | None = None
-    speed_m_s: float | None = None
-    depth_m: float | None = None
-    depth_feedback_ok: bool = False
-    home_verified: bool = False
-    actuator_fault: bool = False
-    mission_signature: str | None = None
-    gps_fix_valid: bool = False
-    position_sample_id: int | None = None
-
-
-class CTDOrchestratorPreview:
-    """Stateful dry-run for all CTD stations. No command interfaces by design."""
-    def __init__(self, *, stable_s=10.0, max_sample_gap_s=2.0):
-        self.lock = RLock()
-        self.stable_s = stable_s
-        self.max_sample_gap_s = max_sample_gap_s
-        self.reset()
-
-    def reset(self):
-        with self.lock:
-            self.stations = []
-            self.station_index = 0
-            self.lifecycle = None
-            self.signature = None
-            self.status = 'idle'
-            self.fault = None
-            self.last_now = None
-            self.last_position_sample_id = None
-            self.last_position_sample_at = None
-            self.last_sequence = None
-            self.reviewed_stations = []
-
-    def configure(self, stations, mission_signature, now=0.0):
-        """Start a NEW dry run only. A restart never resumes an in-flight cycle."""
-        if not isinstance(mission_signature, str) or not mission_signature:
-            raise ValueError('A validated mission signature is required')
-        if not math.isfinite(now):
-            raise ValueError('Invalid clock')
-        normalized = [s.to_dict() if hasattr(s, 'to_dict') else dict(s) for s in stations]
-        if not normalized:
-            raise ValueError('No CTD stations')
-        for s in normalized:
-            if not all(k in s for k in ('loiterSequence', 'targetDepth', 'samplingDuration')):
-                raise ValueError('Incomplete station')
-        with self.lock:
-            self.reset()
-            self.stations = normalized
-            self.signature = mission_signature
-            self.last_now = now
-            self.lifecycle = CTDLifecycle(normalized[0], stable_s=self.stable_s)
-            self.lifecycle.start(now)
-            self.status = 'running'
-            return self.snapshot()
-
-    def _fault(self, reason, now):
-        self.status = 'fault'
-        self.fault = reason
-        if self.lifecycle is not None:
-            self.lifecycle._fail(reason, now)
-
-    def step(self, item: PreviewInput):
-        with self.lock:
-            if not math.isfinite(item.now) or (self.last_now is not None and item.now < self.last_now):
-                raise ValueError('Invalid or nonmonotonic clock')
-            self.last_now = item.now
-            if self.status != 'running':
-                return self.snapshot()
-            if not item.mission_validated or item.mission_signature != self.signature:
-                self._fault('Mission invalidated or changed', item.now)
-                return self.snapshot()
-            if not item.mission_telemetry_fresh:
-                self._fault('Mission telemetry stale', item.now)
-                return self.snapshot()
-            if item.actuator_fault:
-                self._fault('Actuator fault observed', item.now)
-                return self.snapshot()
-            phase = self.lifecycle.phase
-            if item.sequence != self.stations[self.station_index]['loiterSequence']:
-                if phase in (Phase.WAITING, Phase.STABILIZING):
-                    self.lifecycle.stable_since = None
-                elif phase != Phase.READY:
-                    self._fault('Mission sequence changed during CTD operation', item.now)
-                    return self.snapshot()
-            # A position reading is never considered usable without a fix and a NEW sample.
-            new_sample = item.position_sample_id is not None and item.position_sample_id != self.last_position_sample_id
-            position_ok = item.position_fresh and item.gps_fix_valid and new_sample
-            if new_sample:
-                if self.last_position_sample_at is not None and item.now - self.last_position_sample_at > self.max_sample_gap_s:
-                    self.lifecycle.stable_since = None
-                    if phase in (Phase.DESCENDING, Phase.SAMPLING, Phase.RETRACTING):
-                        self._fault('GPS sample gap during CTD operation', item.now)
-                        return self.snapshot()
-                self.last_position_sample_id = item.position_sample_id
-                self.last_position_sample_at = item.now
-            elif self.last_position_sample_at is None or item.now - self.last_position_sample_at > self.max_sample_gap_s:
-                self.lifecycle.stable_since = None
-                if phase in (Phase.DESCENDING, Phase.SAMPLING, Phase.RETRACTING):
-                    self._fault('GPS sample timeout during CTD operation', item.now)
-                    return self.snapshot()
-            if not item.position_fresh or not item.gps_fix_valid:
-                self.lifecycle.stable_since = None
-                if phase in (Phase.DESCENDING, Phase.SAMPLING, Phase.RETRACTING):
-                    self._fault('GPS fix or position lost during CTD operation', item.now)
-                    return self.snapshot()
-            # Require fresh samples to establish dwell; repeated HTTP polling does not count.
-            if not new_sample and phase in (Phase.WAITING, Phase.STABILIZING):
-                return self.snapshot()
-            # Position must be valid throughout operations; repeated reads can retain the
-            # latest observation only within the configured gap, never indefinitely.
-            allowed_position = item.position_fresh and item.gps_fix_valid and (
-                new_sample or (self.last_position_sample_at is not None and
-                               item.now - self.last_position_sample_at <= self.max_sample_gap_s))
-            observation = Observation(
-                now=item.now, sequence=item.sequence, telemetry_fresh=item.mission_telemetry_fresh,
-                mission_validated=item.mission_validated,
-                position_error_m=item.position_error_m if allowed_position else None,
-                speed_m_s=item.speed_m_s if allowed_position else None,
-                depth_m=item.depth_m, depth_feedback_ok=item.depth_feedback_ok,
-                home_verified=item.home_verified, actuator_fault=item.actuator_fault,
-            )
-            self.lifecycle.step(observation)
-            if self.lifecycle.phase == Phase.FAULT:
-                self.status = 'fault'
-                self.fault = self.lifecycle.fault
-            elif self.lifecycle.phase == Phase.READY:
-                # No automatic mission advancement. Preview is blocked at HOME until
-                # a simulated mission-sequence transition is observed separately.
-                self.status = 'awaiting_simulated_advance'
-            return self.snapshot()
-
-    def simulate_advance(self, now, next_sequence):
-        """Offline-only simulated autopilot acknowledgement; NEVER sends MAVLink."""
-        with self.lock:
-            if self.status != 'awaiting_simulated_advance':
-                raise ValueError('HOME not verified or preview not ready')
-            if not math.isfinite(now) or now < self.last_now:
-                raise ValueError('Invalid clock')
-            expected = (self.stations[self.station_index + 1]['loiterSequence']
-                        if self.station_index + 1 < len(self.stations) else None)
-            if next_sequence != expected:
-                raise ValueError('Unexpected next station sequence')
-            self.last_now = now
-            self.reviewed_stations.append(self.station_index)
-            self.station_index += 1
-            if self.station_index == len(self.stations):
-                self.status = 'complete'
-                self.lifecycle = None
-            else:
-                self.lifecycle = CTDLifecycle(self.stations[self.station_index], stable_s=self.stable_s)
-                self.lifecycle.start(now)
-                self.status = 'running'
-                self.last_position_sample_id = None
-                self.last_position_sample_at = None
-            return self.snapshot()
-
-    def snapshot(self):
-        with self.lock:
-            state = self.lifecycle.snapshot() if self.lifecycle else None
-            return {
-                'mode': 'offline_preview_only', 'status': self.status,
-                'stationIndex': self.station_index if self.stations else None,
-                'stationCount': len(self.stations), 'lifecycle': state,
-                'fault': self.fault, 'completedStations': list(self.reviewed_stations),
-                'hardwareCommandsSent': False, 'mavlinkCommandsSent': False,
-                'executionEnabled': False, 'automaticWinchEnabled': False,
-                'automaticAdvanceEnabled': False,
-            }
-
-
-# HYBRID SITL: simulated vehicle telemetry, real winch; bench-only commissioning.
+# Physical BlueBoat autonomous CTD; supervised commissioning.
 # One explicitly started session; no persistent authorization token.
 import os
 import config
 import time
 from threading import Thread, Event, RLock
 import depth_control
+import control
 from state import state, mission_monitor
 from mission_audit import mission_audit
 from ctd_observation import ctd_position_monitor
@@ -200,11 +13,12 @@ from ctd_gps_fix import ctd_gps_fix_monitor
 from ctd_command_ownership import ownership, command_as
 from ctd_encoder_feedback import assess as assess_home
 from ctd_measured_velocity import read as measured_velocity
-from ctd_supervised_motion import ProgressWatchdog, MAX_RUN_S
+from ctd_motion_watchdog import ProgressWatchdog, MAX_RUN_S
 
-class HybridSITL:
+class FieldMission:
     def __init__(self):
         self.lock=RLock()
+        self.stop_lock=RLock()
         self.stop_event=Event()
         self.worker=None
         self.phase='idle'
@@ -218,12 +32,14 @@ class HybridSITL:
         self.advance_sent_at=None
         self.mode=None
         self.mode_at=None
+        self.armed=False
         self.last_run=None
 
-    def update_mode(self, mode, source):
+    def update_mode(self, mode, source, armed=False):
         with self.lock:
             if config.accepts_autopilot(*source) and (self.source is None or tuple(source)==tuple(self.source)):
                 self.mode=mode
+                self.armed=bool(armed)
                 self.mode_at=time.monotonic()
 
     def snapshot(self):
@@ -231,33 +47,33 @@ class HybridSITL:
             return {'phase':self.phase,'error':self.error,'stationIndex':self.index,
                     'stationCount':len(self.stations),'completedStations':list(self.completed),
                     'missionAdvancePending':self.advance_request,
-                    'mode':self.mode,'tokenRequired':False,'maxDepthMeters':2.0,
+                    'mode':self.mode,'armed':self.armed,'tokenRequired':False,'maxDepthMeters':2.0,'maxStationsPerRun':None,
                     'encoderHomeIsPhysicalSwitch':False,
                     'lastRun':dict(self.last_run) if self.last_run else None}
 
     def start(self, stations, depth_limit=2.0, sample_limit_s=15):
         # Explicit opt-in prevents unintentional motor activation at service startup.
-        if not config.HYBRID_SITL_MODE:
-            raise RuntimeError('Set CTD_HYBRID_SITL_ENABLE=1 on isolated bench only')
+        if not config.FIELD_ENABLED:
+            raise RuntimeError('Set CTD_FIELD_ENABLE=1 for supervised field commissioning')
         if type(depth_limit) not in (int,float) or not 0 < depth_limit <= 2.0:
-            raise ValueError('Hybrid depth ceiling must be <= 2 m')
+            raise ValueError('Field depth ceiling must be <= 2 m')
         if type(sample_limit_s) is not int or not 1 <= sample_limit_s <= 60:
             raise ValueError('Sampling ceiling must be 1..60 seconds')
         with self.lock:
             if self.worker and self.worker.is_alive():
-                raise RuntimeError('Hybrid session already running')
+                raise RuntimeError('Autonomous session already running')
             if self.phase not in ('idle','finished','fault','stopped'):
-                raise RuntimeError('Hybrid session not reset')
+                raise RuntimeError('Autonomous session not reset')
             if not stations:
                 raise RuntimeError('No CTD stations configured')
             mission=mission_monitor.snapshot(); audit=mission_audit.snapshot()
-            if (mission['sourceSystem'], mission['sourceComponent']) != config.HYBRID_SOURCE or (audit['sourceSystem'], audit['sourceComponent']) != config.HYBRID_SOURCE:
-                raise RuntimeError('Dedicated SITL source required')
+            if (mission['sourceSystem'], mission['sourceComponent']) != config.BOAT_SOURCE or (audit['sourceSystem'], audit['sourceComponent']) != config.BOAT_SOURCE:
+                raise RuntimeError('Physical BlueBoat source required')
             if not mission['telemetryFresh'] or not audit['missionValidated']:
                 raise RuntimeError('Fresh mission readback and telemetry required')
-            if audit.get('snapshotAgeSeconds',1e9)>30:
+            if audit.get('snapshotAgeSeconds') is None or audit['snapshotAgeSeconds']>30:
                 raise RuntimeError('Mission readback too old')
-            if self.mode!='AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
+            if not self.armed or self.mode!='AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
                 raise RuntimeError('Fresh AUTO heartbeat required')
             if not state.initialized or not state.torque_enabled or state.lock_state!='unlocked' or state.retract_limit.fault:
                 raise RuntimeError('Winch must be initialized, unlocked, torque enabled and fault-free')
@@ -268,6 +84,8 @@ class HybridSITL:
                 raise RuntimeError('Calibrated encoder HOME required before starting')
             if ownership.snapshot()['owner']!='manual':
                 raise RuntimeError('Winch owned by another controller')
+            if any(s['targetDepth'] > depth_limit or s['samplingDuration'] > sample_limit_s for s in stations):
+                raise ValueError('Station exceeds approved depth or sampling ceiling; no silent truncation')
             self.last_run=None
             self.source=(mission['sourceSystem'],mission['sourceComponent'])
             self.audit_generation=audit['auditGeneration']
@@ -276,21 +94,26 @@ class HybridSITL:
             self.advance_request=None;self.advance_sent_at=None
             self.depth_limit=float(depth_limit);self.sample_limit=int(sample_limit_s)
             self.stop_event.clear();self.phase='navigating'
-            self.worker=Thread(target=self._run,daemon=True,name='ctd-hybrid-sitl')
+            self.worker=Thread(target=self._run,daemon=True,name='ctd-field-mission')
             self.worker.start()
             return self.snapshot()
 
     def stop(self):
+        with self.stop_lock:
+            return self._stop_locked()
+
+    def _stop_locked(self):
         # Stop hardware first. Never discard the station snapshot while a worker
         # could still be using it for motion or mission advancement.
         with self.lock:
             self.stop_event.set()
             self.advance_request = None
-            if self.phase not in ('finished', 'fault'):
-                self.phase = 'stopping'
+            previous_phase = self.phase
+            self.phase = 'stopping'
             worker = self.worker
         try:
             depth_control.cancel(stop=True)
+            if state.initialized: control.execute_stop()
         except Exception as exc:
             with self.lock:
                 self.phase = 'fault'
@@ -305,7 +128,7 @@ class HybridSITL:
                 self.phase = 'stopping'
                 return self.snapshot()
             self.last_run = {
-                'phase': self.phase, 'error': self.error,
+                'phase': previous_phase, 'error': self.error,
                 'stationCount': len(self.stations),
                 'completedStations': list(self.completed),
             }
@@ -323,24 +146,24 @@ class HybridSITL:
 
     def _evidence(self, station, require_loiter=True):
         mission=mission_monitor.snapshot();audit=mission_audit.snapshot()
-        if self.source != config.HYBRID_SOURCE or not mission['telemetryFresh'] or tuple((mission['sourceSystem'],mission['sourceComponent']))!=self.source:
+        if self.source != config.BOAT_SOURCE or not mission['telemetryFresh'] or tuple((mission['sourceSystem'],mission['sourceComponent']))!=self.source:
             raise RuntimeError('MAVLink mission source lost or changed')
         if not audit['missionValidated'] or audit['auditGeneration']!=self.audit_generation:
             raise RuntimeError('Mission validation changed or expired')
-        if self.mode!='AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
-            raise RuntimeError('SITL no longer reports fresh AUTO mode')
+        if not self.armed or self.mode!='AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
+            raise RuntimeError('BlueBoat no longer reports fresh AUTO mode')
         if require_loiter and mission['currentSequence']!=station['loiterSequence']:
             raise RuntimeError('LOITER_UNLIM mission item changed')
         position=ctd_position_monitor.snapshot(station,expected_source=self.source)
         gps=ctd_gps_fix_monitor.snapshot(expected_source=self.source)
         if not position['positionFresh'] or not position['stableNow']:
             raise RuntimeError('Station GPS/speed stale or outside 3m/0.3m/s limits')
-        if not gps.get('fixValid',False):
-            # GPS monitor key checked below against actual snapshot format.
-            if not (gps.get('gpsFixValid') or gps.get('validFix') or gps.get('fixValid')):
-                raise RuntimeError('GPS fix invalid')
+        if not gps.get('gpsFixValid'):
+            raise RuntimeError('GPS fix invalid')
+        if not state.initialized or not state.torque_enabled or state.lock_state != 'unlocked' or state.retract_limit.fault:
+            raise RuntimeError('Winch readiness lost')
         if self.stop_event.is_set():
-            raise RuntimeError('Hybrid session stopped')
+            raise RuntimeError('Autonomous session stopped')
 
     def _wait_motion(self, desired, direction, station):
         first=depth_control.get_status(read_position=True)
@@ -367,16 +190,28 @@ class HybridSITL:
         try:
             with command_as('bench_cycle'):
                 self._evidence(station)
-                with self.lock:self.phase='deploying'
-                depth_control.set_target(min(self.depth_limit,station['targetDepth']))
+                with self.lock:
+                    self._evidence(station)
+                    self.phase='deploying'
+                    result = depth_control.set_target(station['targetDepth'])
+                    if not result.get('success'): raise RuntimeError('Depth start failed')
                 self._wait_motion('target_reached',1,station)
                 with self.lock:self.phase='sampling'
-                end=time.monotonic()+min(self.sample_limit,station['samplingDuration'])
+                end=time.monotonic()+station['samplingDuration']
                 while time.monotonic()<end:
                     self._evidence(station)
+                    status = depth_control.get_status(read_position=True)
+                    depth = status.get('depth_m')
+                    if (not status.get('success') or status.get('safety_fault') or
+                        not isinstance(depth, (int, float)) or
+                        not abs(depth - station['targetDepth']) <= config.DEPTH_TOLERANCE_M):
+                        raise RuntimeError('Sampling depth feedback outside tolerance')
                     if self.stop_event.wait(.1):raise RuntimeError('Stopped')
-                with self.lock:self.phase='retracting'
-                depth_control.go_home()
+                with self.lock:
+                    self._evidence(station)
+                    self.phase='retracting'
+                    result = depth_control.go_home()
+                    if not result.get('success'): raise RuntimeError('HOME start failed')
                 self._wait_motion('home_reached',-1,station)
                 with self.lock:self.phase='verifying_home'
                 stable=None;deadline=time.monotonic()+8
@@ -403,6 +238,10 @@ class HybridSITL:
                 while time.monotonic()<wait_deadline:
                     if self.stop_event.is_set():raise RuntimeError('Stopped')
                     mission=mission_monitor.snapshot()
+                    if not mission['telemetryFresh'] or not self.armed or self.mode != 'AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
+                        raise RuntimeError('Navigation telemetry or armed AUTO lost')
+                    if not mission_audit.snapshot()['missionValidated'] or mission_audit.snapshot()['auditGeneration'] != self.audit_generation:
+                        raise RuntimeError('Mission validation expired')
                     if mission.get('currentSequence')==station['loiterSequence']:
                         try:self._evidence(station)
                         except RuntimeError:stable=None
@@ -415,6 +254,8 @@ class HybridSITL:
                 self._cycle(station)
                 # Check motor ownership and fresh HOME again before ANY mission advancement.
                 if ownership.snapshot()['owner']!='manual':raise RuntimeError('Motor ownership not released')
+                if not assess_home(depth_control.get_status(read_position=True),sampled_at=time.monotonic()).get('encoderHomeCandidate') or not measured_velocity().get('measuredStoppedCandidate'):
+                    raise RuntimeError('HOME or stationary feedback lost before advancement')
                 self._evidence(station)
                 with self.lock:
                     self.completed.append(i)
@@ -428,21 +269,28 @@ class HybridSITL:
                 while time.monotonic()<deadline:
                     if self.stop_event.is_set():raise RuntimeError('Stopped')
                     mission=mission_monitor.snapshot()
-                    if mission['telemetryFresh'] and mission['currentSequence']==next_seq:
+                    if not mission['telemetryFresh'] or not self.armed or self.mode != 'AUTO' or self.mode_at is None or time.monotonic()-self.mode_at>3:
+                        raise RuntimeError('Navigation telemetry or armed AUTO lost during advancement')
+                    if mission['telemetryFresh'] and mission['currentSequence']==next_seq and self.advance_sent_at is not None:
                         with self.lock:self.advance_request=None
                         break
                     if self.stop_event.wait(.2):raise RuntimeError('Stopped')
-                else:raise RuntimeError('SITL mission advancement unconfirmed')
+                else:raise RuntimeError('BlueBoat mission advancement unconfirmed')
             with self.lock:self.phase='finished'
         except Exception as exc:
             with self.lock:
-                if self.phase not in ('stopped','stopping'):self.phase='fault';self.error=str(exc)
+                if self.phase not in ('stopped','stopping'):self.error=str(exc)
                 self.advance_request=None
             self.stop_event.set()
-            try:depth_control.cancel(stop=True)
+            try:
+                depth_control.cancel(stop=True)
+                if state.initialized: control.execute_stop()
             except Exception as stop_exc:
                 with self.lock:self.error=str(self.error)+'; STOP FAILED: '+str(stop_exc)
+            finally:
+                with self.lock:
+                    if self.phase not in ('stopped','stopping'): self.phase='fault'
 
-hybrid_sitl=HybridSITL()
+field_mission=FieldMission()
 
 

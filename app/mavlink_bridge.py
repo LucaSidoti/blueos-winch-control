@@ -1,18 +1,18 @@
 """Translate MAVLink servo signals into shared motor control commands."""
 
 import os
+import time
 os.environ.setdefault("MAVLINK20", "1")
 from pymavlink import mavutil
 import config
 import control
 import depth_control
-import ctd_supervised_motion
 from ctd_command_ownership import ownership
 from state import mission_monitor
 from mission_audit import mission_audit
 from ctd_observation import ctd_position_monitor
 from ctd_gps_fix import ctd_gps_fix_monitor
-from ctd_orchestrator import hybrid_sitl
+from ctd_orchestrator import field_mission
 
 # ============================================================
 # MAVLINK HELPERS
@@ -79,19 +79,31 @@ def mavlink_listener():
         try:
             mission_audit.tick(connection)
             # Only the MAVLink listener thread may transmit mission commands.
-            request=hybrid_sitl.snapshot().get('missionAdvancePending')
+            request=field_mission.snapshot().get('missionAdvancePending')
             if request is None:
                 last_advance=None
             elif request != last_advance:
-                with hybrid_sitl.lock:
+                with field_mission.lock:
                     mission = mission_monitor.snapshot()
-                    if (config.HYBRID_SITL_MODE and not hybrid_sitl.stop_event.is_set()
-                        and hybrid_sitl.advance_request == request
-                        and hybrid_sitl.phase == 'advancing'
-                        and hybrid_sitl.source == config.HYBRID_SOURCE
+                    if (config.FIELD_ENABLED and not field_mission.stop_event.is_set()
+                        and field_mission.advance_request == request
+                        and field_mission.phase == 'advancing'
+                        and field_mission.armed and field_mission.mode == "AUTO"
+                        and field_mission.mode_at is not None
+                        and time.monotonic()-field_mission.mode_at <= 3
+                        and mission_audit.snapshot()["missionValidated"]
+                        and mission_audit.snapshot()["auditGeneration"] == field_mission.audit_generation
+                        and field_mission.source == config.BOAT_SOURCE
                         and mission.get('telemetryFresh')
-                        and (mission.get('sourceSystem'), mission.get('sourceComponent')) == config.HYBRID_SOURCE):
-                        connection.mav.mission_set_current_send(*config.HYBRID_SOURCE, int(request))
+                        and mission.get('currentSequence') == field_mission.stations[field_mission.index]['loiterSequence']
+                        and (mission.get('sourceSystem'), mission.get('sourceComponent')) == config.BOAT_SOURCE):
+                        field_mission._evidence(field_mission.stations[field_mission.index])
+                        from ctd_encoder_feedback import assess
+                        from ctd_measured_velocity import read
+                        if not assess(depth_control.get_status(read_position=True), sampled_at=time.monotonic()).get("encoderHomeCandidate") or not read().get("measuredStoppedCandidate"):
+                            raise RuntimeError("HOME or stationary feedback lost at mission transmission")
+                        connection.mav.mission_set_current_send(*config.BOAT_SOURCE, int(request))
+                        field_mission.advance_sent_at = time.monotonic()
                         last_advance = request
             message = connection.recv_match(
                 type=["SERVO_OUTPUT_RAW", "MISSION_CURRENT", "MISSION_COUNT", "MISSION_ITEM_INT", "MISSION_ITEM", "MISSION_ACK", "GLOBAL_POSITION_INT", "GPS_RAW_INT", "HEARTBEAT"],
@@ -105,15 +117,19 @@ def mavlink_listener():
             if not config.accepts_autopilot(message.get_srcSystem(), message.get_srcComponent()):
                 continue
 
-            # No MAVLink joystick motion or servo reset in hybrid bench mode.
-            if config.HYBRID_SITL_MODE and message.get_type() == "SERVO_OUTPUT_RAW":
+            # Only joystick STOP is allowed with field execution enabled.
+            if config.FIELD_ENABLED and message.get_type() == "SERVO_OUTPUT_RAW":
+                if message.servo10_raw == config.PWM_STOP:
+                    field_mission.stop()
+                    control.execute_stop()
+                    reset_servo_signal(connection, *config.BOAT_SOURCE)
                 continue
 
             if message.get_type() == "HEARTBEAT":
                 if message.get_srcComponent()==1 and message.get_type() == 'HEARTBEAT':
                     try:
                         mode=mavutil.mode_string_v10(message)
-                        hybrid_sitl.update_mode(mode,(message.get_srcSystem(),message.get_srcComponent()))
+                        field_mission.update_mode(mode,(message.get_srcSystem(),message.get_srcComponent()), bool(message.base_mode & 128))
                     except Exception:
                         pass
                 continue
@@ -168,8 +184,8 @@ def mavlink_listener():
                     flush=True,
                 )
                 try:
-                    if hybrid_sitl.snapshot()['phase'] in ('navigating','deploying','sampling','retracting','verifying_home','advancing'):
-                        raise RuntimeError('Hybrid SITL session active')
+                    if field_mission.snapshot()['phase'] in ('navigating','deploying','sampling','retracting','verifying_home','advancing'):
+                        raise RuntimeError('Autonomous CTD session active')
                     if ownership.snapshot()['owner'] != 'manual':
                         raise RuntimeError('CTD cycle active; press STOP first')
                     depth_control.cancel(stop=False)
@@ -191,8 +207,7 @@ def mavlink_listener():
                     flush=True,
                 )
                 try:
-                    hybrid_sitl.stop()
-                    ctd_supervised_motion.cycle_stop()
+                    field_mission.stop()
                     control.execute_stop()
                     print(
                         "Winch stopped",
@@ -210,8 +225,8 @@ def mavlink_listener():
                     flush=True,
                 )
                 try:
-                    if hybrid_sitl.snapshot()['phase'] in ('navigating','deploying','sampling','retracting','verifying_home','advancing'):
-                        raise RuntimeError('Hybrid SITL session active')
+                    if field_mission.snapshot()['phase'] in ('navigating','deploying','sampling','retracting','verifying_home','advancing'):
+                        raise RuntimeError('Autonomous CTD session active')
                     if ownership.snapshot()['owner'] != 'manual':
                         raise RuntimeError('CTD cycle active; press STOP first')
                     depth_control.cancel(stop=False)

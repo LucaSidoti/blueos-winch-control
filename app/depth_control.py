@@ -7,7 +7,7 @@ is measured from the operational HOME. Automatic depth control never changes the
 retract safety reference; only explicit HOME calibration can rebase it.
 """
 import math
-from threading import Event, Thread
+from threading import Event, Thread, RLock
 
 import config
 import control
@@ -19,6 +19,7 @@ from ctd_command_ownership import command_as, current_requester
 _worker = None
 _cancel = Event()
 _generation = 0
+_lifecycle_lock = RLock()
 
 
 def payout_from_counts(deployed_counts):
@@ -65,7 +66,7 @@ def get_status(read_position=True):
             if read_position:
                 payout, depth, revs = _sample()
             else:
-                payout, revs = payout_from_counts(state.retract_limit.deployed_counts)
+                payout, revs = payout_from_counts(state.retract_limit.deployed_counts - state.operational_home_counts)
                 depth = payout - config.SENSOR_HEIGHT_ABOVE_WATER_M
         except Exception as exc:
             return {'success': False, 'error': str(exc)}
@@ -154,11 +155,12 @@ def _run_depth(generation, owner):
                     phase = 'retracting'
                 command = velocity
 
-            if generation != _generation or _cancel.is_set() or not state.depth.active:
-                return
-            with command_as(owner):
-                control.write_velocity(command)
-            _set_motion_state(command, velocity, phase)
+            with state.bus_lock:
+                if generation != _generation or _cancel.is_set() or not state.depth.active:
+                    return
+                with command_as(owner):
+                    control.write_velocity(command)
+                _set_motion_state(command, velocity, phase)
     except Exception as exc:
         _fault(exc)
 
@@ -192,10 +194,12 @@ def _run_home(generation, owner):
                 phase = 'homing'
 
             try:
-                if generation != _generation or _cancel.is_set() or not state.depth.active:
-                    return
-                with command_as(owner):
-                    control.write_velocity(velocity)
+                with state.bus_lock:
+                    if generation != _generation or _cancel.is_set() or not state.depth.active:
+                        return
+                    with command_as(owner):
+                        control.write_velocity(velocity)
+                    _set_motion_state(velocity, velocity, phase)
             except RuntimeError as exc:
                 # Reaching the independent braking envelope is a successful,
                 # safe end condition for HOME, not a depth-control fault.
@@ -205,7 +209,6 @@ def _run_home(generation, owner):
                     state.depth.active = False
                     return
                 raise exc
-            _set_motion_state(velocity, velocity, phase)
     except Exception as exc:
         _fault(exc)
 
@@ -217,11 +220,16 @@ def _fault(exc):
     state.depth.command_velocity = 0
     try:
         control.execute_stop()
-    except Exception:
-        pass
+    except Exception as stop_exc:
+        state.depth.last_error += "; STOP FAILED: " + str(stop_exc)
+        retract_safety.record_fault(stop_exc)
 
 
 def _start_worker(mode, target_m=None):
+    with _lifecycle_lock:
+        return _start_worker_locked(mode, target_m)
+
+def _start_worker_locked(mode, target_m=None):
     global _worker, _generation
     from ctd_command_ownership import ownership
     if ownership.snapshot()['owner'] != current_requester():
@@ -261,16 +269,19 @@ def go_home():
 
 def cancel(stop=True):
     global _generation
-    _generation += 1
-    state.depth.active = False
-    _cancel.set()
-    if stop and state.initialized:
-        try:
-            control.execute_stop()
-        except Exception:
-            pass
-    if state.depth.phase not in ('idle', 'target_reached', 'home_reached', 'fault'):
-        state.depth.phase = 'cancelled'
-    state.depth.command_velocity = 0
-    state.depth.mode = 'idle'
-    return get_status(read_position=False)
+    with _lifecycle_lock:
+        with state.bus_lock:
+            _generation += 1
+            state.depth.active = False
+            _cancel.set()
+            if stop and state.initialized:
+                control.execute_stop()
+            if state.depth.phase not in ('idle', 'target_reached', 'home_reached', 'fault'):
+                state.depth.phase = 'cancelled'
+            state.depth.command_velocity = 0
+            state.depth.mode = 'idle'
+        if _worker is not None and _worker.is_alive():
+            _worker.join(timeout=2.0)
+            if _worker.is_alive():
+                raise RuntimeError('Depth worker did not terminate')
+        return get_status(read_position=False)
