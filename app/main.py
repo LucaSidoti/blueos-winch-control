@@ -6,6 +6,7 @@ from threading import Thread, RLock
 from litestar import Litestar, get, post
 from litestar.static_files.config import StaticFilesConfig
 import config
+from camera import start_camera, camera_status, camera_frame
 import control
 import depth_control
 from ctd_mission import CTDMissionCoordinator
@@ -596,12 +597,16 @@ mavlink_thread.start()
 ctd_validation_thread = Thread(target=_ctd_auto_validation_worker, daemon=True)
 ctd_validation_thread.start()
 
+start_camera()
+
 # ============================================================
 # APPLICATION
 # ============================================================
 
 app = Litestar(
     route_handlers=[
+        camera_status,
+        camera_frame,
         status,
         ping_motor,
         initialize_motor,

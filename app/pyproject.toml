@@ -9,10 +9,12 @@ dependencies = [
     "uvicorn",
     "dynamixel-sdk",
     "pymavlink",
+    "pyserial",
 ]
 
 [tool.setuptools]
 py-modules = [
+    "camera",
     "config",
     "control",
     "ctd_auto_validation",

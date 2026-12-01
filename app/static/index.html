@@ -770,6 +770,15 @@
 
 
     <div class="panel">
+        <div class="setup-title">LIVE CAMERA</div>
+        <div id="camera-state" role="status" style="margin-bottom:10px;color:#94a3b8">Waiting for camera...</div>
+        <div style="position:relative;background:#020617;border-radius:8px;aspect-ratio:4/3;max-width:480px;margin:auto;display:grid;place-items:center;overflow:hidden">
+            <span id="camera-placeholder" style="color:#94a3b8">No live image</span>
+            <img id="camera-image" alt="Live Nicla Vision feed" hidden style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain">
+        </div>
+    </div>
+
+    <div class="panel">
         <div class="setup-title">LIVE MOTOR TELEMETRY</div>
 
         <div class="telemetry-grid">
@@ -1662,6 +1671,49 @@
  document.getElementById('hybrid-start').onclick=()=>{if(confirm('Start physical BlueBoat CTD mission? Confirm clearance and supervision.'))act('/ctd/autonomous/start',{depth_limit_m:0.5,sample_limit_s:10})};
  document.getElementById('hybrid-stop').onclick=()=>act('/ctd/autonomous/stop',{});
  await refresh();setInterval(refresh,2000);
+})();
+</script>
+<script>
+(function () {
+    const image = document.getElementById('camera-image');
+    const state = document.getElementById('camera-state');
+    const placeholder = document.getElementById('camera-placeholder');
+    let url = null;
+    function offline(message) {
+        image.hidden = true;
+        image.removeAttribute('src');
+        placeholder.hidden = false;
+        state.textContent = message;
+        state.style.color = '#fbbf24';
+        if (url) URL.revokeObjectURL(url);
+        url = null;
+    }
+    async function poll() {
+        const start = performance.now();
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 1500);
+        try {
+            const response = await fetch('/camera/frame', {cache:'no-store', signal:controller.signal});
+            if (!response.ok) throw new Error('No recent frame');
+            const blob = await response.blob();
+            const next = URL.createObjectURL(blob);
+            const previous = url;
+            url = next;
+            image.src = next;
+            if (previous) URL.revokeObjectURL(previous);
+            image.hidden = false;
+            placeholder.hidden = true;
+            state.textContent = '● LIVE';
+            state.style.color = '#86efac';
+        } catch (error) {
+            offline('Camera unavailable / no recent frame');
+        } finally {
+            clearTimeout(timeout);
+            setTimeout(poll, Math.max(0, 100 - (performance.now() - start)));
+        }
+    }
+    image.addEventListener('error', () => offline('Invalid camera image'));
+    poll();
 })();
 </script>
 </body>
